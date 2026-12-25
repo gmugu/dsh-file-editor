@@ -1,21 +1,20 @@
 /**
  * Host-half verification: the real /file-editor/api and /file-editor/bundle
- * handlers are driven with synthetic requests, so the checks run without HTTP
- * and without the deployment's login gate (dsh-login-gate wraps every
- * registered route, so an unauthenticated HTTP call never reaches a plugin).
+ * handlers are driven with synthetic requests, so the checks run without HTTP.
+ * Route admission is checked separately by asserting the policy both routes
+ * register with WebServer.
  *
  * Everything a request would exercise is exercised: the dispatch and its
- * guards, the Connection verdict and its translation to an error code, session
- * cwd resolution (header first, then the documented client fallback), path
- * absolutization, the workspace fence through realpath, bounded text reads with
- * binary detection, and the atomic write.
+ * guards, session cwd resolution (header first, then the documented client
+ * fallback), path absolutization, the workspace fence through realpath, bounded
+ * text reads with binary detection, and the atomic write.
  */
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { after, before, test } from 'node:test'
-import { createApiHandler } from '../lib/index.js'
+import { apply, createApiHandler } from '../lib/index.js'
 import { createBundleRouteHandler } from '../lib/bundle-route.js'
 import { isWithin } from '../lib/fs-tree.js'
 import { resolveSessionPath } from '../lib/session-path.js'
@@ -83,20 +82,15 @@ async function call(handler, req) {
 /**
  * A host context whose session header carries `cwd` (or no session at all).
  *
- * `connection` stands in for Connection's verdict. The plugin's whole contract
- * with that service is "undefined admits the request, a status refuses it", so
- * the cases drive that verdict directly: re-deriving Connection's Host/Origin/
- * browser-auth table here would only test a copy of somebody else's decision
- * (that table belongs to @deepseek-ai/dsh-client-connection and its own tests).
- * Pass a number to refuse every request with it, or a function to judge one.
+ * Authentication and Host/Origin checks happen in WebServer before these
+ * handlers are called, so the synthetic requests can exercise the handler
+ * contract without reproducing that admission policy.
  */
-function makeCtx({ cwd, sessionId = SESSION, rejection = () => undefined } = {}) {
-  const verdict = typeof rejection === 'function' ? rejection : () => rejection
+function makeCtx({ cwd, sessionId = SESSION } = {}) {
   return {
     sessions: {
       get: (id) => (cwd !== undefined && id === sessionId ? { header: { cwd } } : undefined),
     },
-    connection: { requestRejection: (req) => verdict(req) },
   }
 }
 
@@ -260,38 +254,33 @@ test('the dispatch guards method, route shape and body', async () => {
   assert.equal(noBody.status, 400)
 })
 
-test('the API applies the Connection verdict and keeps its status', async () => {
-  const payload = JSON.stringify({ sessionId: SESSION, path: 'empty.txt' })
-
-  const admitted = await call(createApiHandler(makeCtx({ cwd: workspace })), makeReq({ body: payload }))
-  assert.equal(admitted.status, 200)
-
-  const untrusted = await call(createApiHandler(makeCtx({ cwd: workspace, rejection: 403 })), makeReq({ body: payload, host: 'evil.example' }))
-  assert.equal(untrusted.status, 403)
-  assert.equal(untrusted.json.error.code, 'forbidden')
-
-  // An unauthenticated browser is Connection's 401, not a flattened "forbidden":
-  // the body must be able to tell "log in again" from "not this origin".
-  const unauthenticated = await call(createApiHandler(makeCtx({ cwd: workspace, rejection: 401 })), makeReq({ body: payload }))
-  assert.equal(unauthenticated.status, 401)
-  assert.equal(unauthenticated.json.error.code, 'unauthorized')
-
-  // The verdict is asked about THIS request, before any dispatch.
-  let seenHost
-  const judged = await call(createApiHandler(makeCtx({
-    cwd: workspace,
-    rejection: (req) => {
-      seenHost = req.headers.host
-      return undefined
+test('both routes require WebServer authentication', () => {
+  const routes = []
+  const ctx = {
+    sessions: { get: () => undefined },
+    webServer: {
+      register: (route) => {
+        routes.push(route)
+        return () => {}
+      },
     },
-  })), makeReq({ body: payload, host: 'nas.example:3080' }))
-  assert.equal(seenHost, 'nas.example:3080')
-  assert.equal(judged.status, 200)
+    effect: (callback) => { callback() },
+  }
+
+  apply(ctx)
+
+  assert.deepEqual(
+    routes.map(route => ({ kind: route.kind, path: route.path, auth: route.auth })),
+    [
+      { kind: 'prefix', path: '/file-editor/api', auth: 'required' },
+      { kind: 'prefix', path: '/file-editor/bundle', auth: 'required' },
+    ],
+  )
+  assert.ok(routes.every(route => typeof route.handler === 'function'))
 })
 
-test('the bundle route serves the chunk, revalidates it, and applies the Connection verdict', async () => {
-  const reject = (req) => (req.headers.host === '127.0.0.1:3080' ? undefined : 403)
-  const handler = createBundleRouteHandler(reject)
+test('the bundle route serves the chunk and revalidates it', async () => {
+  const handler = createBundleRouteHandler()
   const request = (options) => makeReq({ method: 'GET', url: '/file-editor/bundle/editor.js', ...options })
 
   const first = await call(handler, request())
@@ -308,13 +297,6 @@ test('the bundle route serves the chunk, revalidates it, and applies the Connect
   const stale = await call(handler, request({ headers: { 'if-none-match': '"000000000000"' } }))
   assert.equal(stale.status, 200)
 
-  const foreign = await call(handler, request({ host: 'evil.example' }))
-  assert.equal(foreign.status, 403)
-
-  const unauthenticated = await call(createBundleRouteHandler(() => 401), request())
-  assert.equal(unauthenticated.status, 401)
-  assert.equal(unauthenticated.body, 'unauthorized')
-
   const other = await call(handler, makeReq({ method: 'GET', url: '/file-editor/bundle/terminal.js' }))
   assert.equal(other.status, 404)
 
@@ -328,7 +310,7 @@ test('the bundle route serves the chunk, revalidates it, and applies the Connect
   assert.equal(head.status, 200)
 
   // A correctly named but unbuilt chunk is a loud 404, not an empty 200.
-  const unbuilt = await call(createBundleRouteHandler(reject, tmpdir()), request())
+  const unbuilt = await call(createBundleRouteHandler(tmpdir()), request())
   assert.equal(unbuilt.status, 404)
 })
 

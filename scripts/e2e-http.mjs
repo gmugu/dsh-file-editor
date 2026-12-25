@@ -4,11 +4,11 @@
  * Drives the real routes over loopback — no browser, no mocking: the plugin's
  * client bundle is fetched, its lazy chunk is fetched and revalidated, and the
  * JSON API is exercised for a read/write round trip, the CRLF round trip, the
- * workspace fence, the method/route guards and the browser-trust fence.
+ * workspace fence, the method/route guards and route admission.
  *
- * IMPORTANT: this deployment fronts every route with dsh-login-gate, which
- * answers unauthenticated requests with 302 (GET) or 401 (POST) before they
- * reach any plugin. Supply the session cookie your signed-in browser uses:
+ * IMPORTANT: both plugin routes require WebServer authentication; an
+ * unauthenticated request is refused before it reaches the plugin. Supply the
+ * session cookie your signed-in browser uses:
  *
  *   $env:DSH_COOKIE = 'dsh_session=...'        # PowerShell
  *   node scripts/e2e-http.mjs
@@ -147,7 +147,7 @@ async function main() {
   const badJson = await send('/file-editor/api/fs.read', { method: 'POST', body: '{not json' })
   check('malformed body → 400 bad-request', badJson.status === 400, `status ${badJson.status}`)
 
-  // 8. the browser-trust fence
+  // 8. route admission
   const foreignApi = await send('/file-editor/api/fs.read', {
     method: 'POST', body: JSON.stringify({ sessionId: SESSION, cwd: WORKSPACE, path: TEMP_FILE }), host: 'evil.example',
   })
